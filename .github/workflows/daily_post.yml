@@ -1,0 +1,62 @@
+name: Daily Instagram Reel Autopost
+
+on:
+  schedule:
+    # Runs every hour from 12:30 UTC (6:00 PM IST) to 17:30 UTC (11:00 PM IST).
+    # The script picks 1 random hour per day in that window + 0-55 min jitter,
+    # so it posts at a different time between 6:00 PM and 11:55 PM IST every day.
+    - cron: "30 12-17 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Test without actually posting"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ig-autopost
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install requests
+        run: pip install requests
+
+      - name: Post next video safely
+        env:
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          VIDEO_BASE_URL: ${{ vars.VIDEO_BASE_URL }}
+          WINDOW_START_HOUR_IST: "18"
+          WINDOW_END_HOUR_IST: "23"
+          JITTER_MAX_MINUTES: "55"
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+        run: python post_next_video.py
+
+      - name: Save updated state.json
+        if: github.event_name == 'schedule' || inputs.dry_run == 'false'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add state.json
+          git diff --cached --quiet || git commit -m "chore: update posted video state"
+          git push
