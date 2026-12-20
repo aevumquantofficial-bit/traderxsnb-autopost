@@ -45,6 +45,9 @@ jobs:
         env:
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           VIDEO_BASE_URL: ${{ vars.VIDEO_BASE_URL }}
           WINDOW_START_HOUR_IST: "18"
           WINDOW_END_HOUR_IST: "23"
@@ -52,11 +55,11 @@ jobs:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
         run: python post_next_video.py
 
-      - name: Save updated state.json
+      - name: Save updated state files
         if: github.event_name == 'schedule' || inputs.dry_run == 'false'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add state.json
+          git add state.json yt_videos.json
           git diff --cached --quiet || git commit -m "chore: update posted video state"
           git push
