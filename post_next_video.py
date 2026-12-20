@@ -24,6 +24,54 @@ def load_state() -> dict:
     return json.loads(STATE_FILE.read_text(encoding="utf-8"))
 
 
+def make_youtube_public(day_num: int) -> None:
+    client_id = os.getenv("YT_CLIENT_ID", "").strip()
+    client_secret = os.getenv("YT_CLIENT_SECRET", "").strip()
+    refresh_token = os.getenv("YT_REFRESH_TOKEN", "").strip()
+    yt_file = ROOT / "yt_videos.json"
+
+    if not (client_id and client_secret and refresh_token and yt_file.exists()):
+        print("YouTube credentials or yt_videos.json missing; skipping YouTube publish.")
+        return
+
+    videos = json.loads(yt_file.read_text(encoding="utf-8"))
+    target = next((v for v in videos if v.get("day") == day_num), None)
+    if not target:
+        print(f"No YouTube video entry found for Day {day_num}.")
+        return
+    if target.get("status") == "public":
+        print(f"YouTube Day {day_num} is already public.")
+        return
+
+    tok_resp = requests.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        },
+        timeout=30,
+    )
+    tok_resp.raise_for_status()
+    access_token = tok_resp.json()["access_token"]
+
+    vid = target["video_id"]
+    upd_resp = requests.put(
+        "https://www.googleapis.com/youtube/v3/videos?part=status",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+        },
+        json={"id": vid, "status": {"privacyStatus": "public"}},
+        timeout=30,
+    )
+    upd_resp.raise_for_status()
+    target["status"] = "public"
+    yt_file.write_text(json.dumps(videos, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"SUCCESS! YouTube Day {day_num} ({vid}) is now PUBLIC.")
+
+
 def save_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
@@ -160,6 +208,8 @@ def main() -> int:
     )
     state["last_posted_date"] = today_utc
     save_state(state)
+
+    make_youtube_public(day_num)
     return 0
 
 
