@@ -166,17 +166,23 @@ def main() -> int:
         raise ValueError("Missing IG_ACCESS_TOKEN, IG_USER_ID, or VIDEO_BASE_URL environment variable.")
 
     video_url = f"{raw_base_url}/{video_path.name}"
+    cover_url = f"{raw_base_url}/{_thumb_path.name}" if _thumb_path.exists() else None
     print(f"Creating Reel container for {video_url}...")
+
+    media_payload = {
+        "media_type": "REELS",
+        "video_url": video_url,
+        "caption": caption,
+        "share_to_feed": "true",
+        "access_token": token,
+    }
+    if cover_url:
+        media_payload["cover_url"] = cover_url
+        print(f"Using thumbnail cover_url: {cover_url}")
 
     create_resp = requests.post(
         f"{GRAPH_BASE}/{ig_user_id}/media",
-        data={
-            "media_type": "REELS",
-            "video_url": video_url,
-            "caption": caption,
-            "share_to_feed": "true",
-            "access_token": token,
-        },
+        data=media_payload,
         timeout=60,
     )
     create_resp.raise_for_status()
