@@ -24,25 +24,13 @@ def load_state() -> dict:
     return json.loads(STATE_FILE.read_text(encoding="utf-8"))
 
 
-def make_youtube_public(day_num: int) -> None:
+def _yt_access_token() -> str | None:
     client_id = os.getenv("YT_CLIENT_ID", "").strip()
     client_secret = os.getenv("YT_CLIENT_SECRET", "").strip()
     refresh_token = os.getenv("YT_REFRESH_TOKEN", "").strip()
-    yt_file = ROOT / "yt_videos.json"
-
-    if not (client_id and client_secret and refresh_token and yt_file.exists()):
-        print("YouTube credentials or yt_videos.json missing; skipping YouTube publish.")
-        return
-
-    videos = json.loads(yt_file.read_text(encoding="utf-8"))
-    target = next((v for v in videos if v.get("day") == day_num), None)
-    if not target:
-        print(f"No YouTube video entry found for Day {day_num}.")
-        return
-    if target.get("status") == "public":
-        print(f"YouTube Day {day_num} is already public.")
-        return
-
+    if not (client_id and client_secret and refresh_token):
+        print("YouTube credentials missing; skipping YouTube.")
+        return None
     tok_resp = requests.post(
         "https://oauth2.googleapis.com/token",
         data={
@@ -54,22 +42,159 @@ def make_youtube_public(day_num: int) -> None:
         timeout=30,
     )
     tok_resp.raise_for_status()
-    access_token = tok_resp.json()["access_token"]
+    return tok_resp.json()["access_token"]
 
-    vid = target["video_id"]
-    upd_resp = requests.put(
-        "https://www.googleapis.com/youtube/v3/videos?part=status",
+
+def _parse_youtube_txt(day_num: int) -> tuple[str, str, list[str]]:
+    txt_path = CONTENT_DIR / f"day{day_num}_youtube.txt"
+    title = f"Trading Day {day_num} #shorts #trading"
+    description = ""
+    tags: list[str] = []
+    if not txt_path.exists():
+        return title, description, tags
+    raw = txt_path.read_text(encoding="utf-8").strip()
+    # Format A: TITLES: / 1. ... / DESCRIPTION: / ... / TAGS: ...
+    m = re.search(r"TITLES:\s*\n\s*1\.\s*(.+)", raw)
+    if m:
+        title = m.group(1).strip()
+        dm = re.search(r"DESCRIPTION:\s*\n(.*?)\n\s*TAGS:", raw, re.S)
+        if dm:
+            description = dm.group(1).strip()
+        tm = re.search(r"TAGS:\s*(.+)", raw)
+        if tm:
+            tags = [t.strip() for t in tm.group(1).split(",") if t.strip()]
+    else:
+        # Format B: first line is the title, rest is the description.
+        lines = [ln.rstrip() for ln in raw.splitlines()]
+        if lines:
+            title = lines[0].strip()
+            description = "\n".join(lines[1:]).strip()
+    if "#shorts" not in title.lower() and len(title) + 8 <= 100:
+        title = f"{title} #shorts"
+    return title[:100], description, tags[:15]
+
+
+def _upload_youtube_video(day_num: int, video_path: Path, access_token: str) -> str:
+    title, description, tags = _parse_youtube_txt(day_num)
+    body = {
+        "snippet": {
+            "title": title,
+            "description": description,
+            "tags": tags,
+            "categoryId": "27",
+        },
+        "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
+    }
+    init = requests.post(
+        "https://www.googleapis.com/upload/youtube/v3/videos"
+        "?uploadType=resumable&part=snippet,status",
         headers={
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
+            "X-Upload-Content-Length": str(video_path.stat().st_size),
+            "X-Upload-Content-Type": "video/mp4",
         },
-        json={"id": vid, "status": {"privacyStatus": "public"}},
-        timeout=30,
+        json=body,
+        timeout=60,
     )
-    upd_resp.raise_for_status()
-    target["status"] = "public"
-    yt_file.write_text(json.dumps(videos, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"SUCCESS! YouTube Day {day_num} ({vid}) is now PUBLIC.")
+    init.raise_for_status()
+    upload_url = init.headers["Location"]
+    with video_path.open("rb") as fh:
+        up = requests.put(
+            upload_url,
+            headers={"Content-Type": "video/mp4"},
+            data=fh,
+            timeout=600,
+        )
+    up.raise_for_status()
+    video_id = up.json()["id"]
+    # Best-effort custom thumbnail; never fail the upload over it.
+    thumb = CONTENT_DIR / f"day{day_num}_thumbnail_traderxsnb.jpg"
+    if thumb.exists():
+        try:
+            requests.post(
+                "https://www.googleapis.com/upload/youtube/v3/thumbnails/set"
+                f"?videoId={video_id}",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "image/jpeg",
+                },
+                data=thumb.read_bytes(),
+                timeout=120,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"YouTube thumbnail set skipped for Day {day_num}: {exc}")
+    return video_id
+
+
+def make_youtube_public(day_num: int, video_path: Path | None = None) -> None:
+    """Make Day N public on YouTube.
+
+    If yt_videos.json already has an unlisted entry, flip it public (old flow).
+    If there is no entry (Day 11 onward), upload the file from content/ using
+    the same GitHub Secrets credentials and record the new video_id, so no
+    manual unlisted upload is ever needed again.
+    """
+    yt_file = ROOT / "yt_videos.json"
+    videos = []
+    if yt_file.exists():
+        videos = json.loads(yt_file.read_text(encoding="utf-8"))
+    target = next((v for v in videos if v.get("day") == day_num), None)
+    if target and target.get("status") == "public":
+        print(f"YouTube Day {day_num} is already public.")
+        return
+
+    access_token = _yt_access_token()
+    if not access_token:
+        return
+
+    if target:
+        vid = target["video_id"]
+        upd_resp = requests.put(
+            "https://www.googleapis.com/youtube/v3/videos?part=status",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            json={"id": vid, "status": {"privacyStatus": "public"}},
+            timeout=30,
+        )
+        upd_resp.raise_for_status()
+        target["status"] = "public"
+        print(f"SUCCESS! YouTube Day {day_num} ({vid}) is now PUBLIC.")
+    else:
+        if video_path is None:
+            matches = sorted(CONTENT_DIR.glob(f"day{day_num}_*.mp4"))
+            video_path = matches[0] if matches else None
+        if video_path is None or not video_path.exists():
+            print(f"No video file found for YouTube Day {day_num}; skipping.")
+            return
+        vid = _upload_youtube_video(day_num, video_path, access_token)
+        title, _, _ = _parse_youtube_txt(day_num)
+        videos.append(
+            {
+                "day": day_num,
+                "file": video_path.name,
+                "video_id": vid,
+                "title": title,
+                "status": "public",
+            }
+        )
+        videos.sort(key=lambda v: v.get("day", 0))
+        print(f"SUCCESS! YouTube Day {day_num} uploaded and PUBLIC ({vid}).")
+
+    yt_file.write_text(
+        json.dumps(videos, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+
+def youtube_catchup(posted_days: set[int]) -> None:
+    """Upload/flip any already-posted day that YouTube missed earlier."""
+    for day_num in sorted(posted_days):
+        try:
+            make_youtube_public(day_num)
+        except Exception as exc:  # noqa: BLE001
+            print(f"YouTube catch-up failed for Day {day_num}: {exc}")
 
 
 def save_state(state: dict) -> None:
@@ -215,7 +340,11 @@ def main() -> int:
     state["last_posted_date"] = today_utc
     save_state(state)
 
-    make_youtube_public(day_num)
+    try:
+        make_youtube_public(day_num, video_path)
+    except Exception as exc:  # noqa: BLE001
+        print(f"YouTube publish failed for Day {day_num}: {exc}")
+    youtube_catchup(posted_days | {day_num})
     return 0
 
 
