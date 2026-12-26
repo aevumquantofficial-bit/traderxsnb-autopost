@@ -74,7 +74,9 @@ def _parse_youtube_txt(day_num: int) -> tuple[str, str, list[str]]:
     return title[:100], description, tags[:15]
 
 
-def _upload_youtube_video(day_num: int, video_path: Path, access_token: str) -> str:
+def _upload_youtube_video(
+    day_num: int, video_path: Path, access_token: str, privacy: str = "unlisted"
+) -> str:
     title, description, tags = _parse_youtube_txt(day_num)
     body = {
         "snippet": {
@@ -83,7 +85,7 @@ def _upload_youtube_video(day_num: int, video_path: Path, access_token: str) -> 
             "tags": tags,
             "categoryId": "27",
         },
-        "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
+        "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False},
     }
     init = requests.post(
         "https://www.googleapis.com/upload/youtube/v3/videos"
@@ -169,7 +171,9 @@ def make_youtube_public(day_num: int, video_path: Path | None = None) -> None:
         if video_path is None or not video_path.exists():
             print(f"No video file found for YouTube Day {day_num}; skipping.")
             return
-        vid = _upload_youtube_video(day_num, video_path, access_token)
+        # Rahul formula: video pehle UNLISTED jaati hai, post ke time sirf
+        # unlisted -> public flip hota hai (scheduled rakhne se views nahi aate).
+        vid = _upload_youtube_video(day_num, video_path, access_token, "unlisted")
         title, _, _ = _parse_youtube_txt(day_num)
         videos.append(
             {
@@ -177,11 +181,30 @@ def make_youtube_public(day_num: int, video_path: Path | None = None) -> None:
                 "file": video_path.name,
                 "video_id": vid,
                 "title": title,
-                "status": "public",
+                "status": "unlisted",
             }
         )
         videos.sort(key=lambda v: v.get("day", 0))
-        print(f"SUCCESS! YouTube Day {day_num} uploaded and PUBLIC ({vid}).")
+        yt_file.write_text(
+            json.dumps(videos, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        print(f"YouTube Day {day_num} uploaded UNLISTED ({vid}); flipping public.")
+        upd_resp = requests.put(
+            "https://www.googleapis.com/youtube/v3/videos?part=status",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            json={"id": vid, "status": {"privacyStatus": "public"}},
+            timeout=30,
+        )
+        upd_resp.raise_for_status()
+        videos[-1]["status"] = "public" if videos[-1]["day"] == day_num else videos[-1]["status"]
+        for v in videos:
+            if v.get("day") == day_num:
+                v["status"] = "public"
+        print(f"SUCCESS! YouTube Day {day_num} unlisted -> PUBLIC ({vid}).")
 
     yt_file.write_text(
         json.dumps(videos, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -195,6 +218,69 @@ def youtube_catchup(posted_days: set[int]) -> None:
             make_youtube_public(day_num)
         except Exception as exc:  # noqa: BLE001
             print(f"YouTube catch-up failed for Day {day_num}: {exc}")
+
+
+def youtube_preupload_unlisted(posted_days: set[int], ahead: int = 3) -> None:
+    """Rahul formula: upcoming videos pehle UNLISTED upload rakho.
+
+    Scheduled rakhne se views nahi aate, isliye video pehle unlisted jaati
+    hai aur post wale din sirf unlisted -> public flip hota hai. Har run
+    mein agle `ahead` dinon tak hi pre-upload karo taaki quota bache.
+    """
+    yt_file = ROOT / "yt_videos.json"
+    videos = []
+    if yt_file.exists():
+        videos = json.loads(yt_file.read_text(encoding="utf-8"))
+    known = {v.get("day") for v in videos}
+    upcoming = []
+    for path in sorted(CONTENT_DIR.glob("day*_*.mp4")):
+        m = re.match(r"day(\d+)_", path.name)
+        if not m:
+            continue
+        day_num = int(m.group(1))
+        if day_num not in posted_days and day_num not in known:
+            upcoming.append((day_num, path))
+    upcoming.sort()
+    if not upcoming:
+        return
+    # Sirf agle `ahead` dinon ka unlisted buffer rakho (quota bachane ke liye):
+    # sabse pehle unposted din se aage ke `ahead` din tak hi pre-upload karo.
+    all_days = []
+    for path in CONTENT_DIR.glob("day*_*.mp4"):
+        m = re.match(r"day(\d+)_", path.name)
+        if m:
+            all_days.append(int(m.group(1)))
+    unposted = [d for d in all_days if d not in posted_days]
+    if unposted:
+        limit_day = min(unposted) + ahead - 1
+        upcoming = [(d, pth) for d, pth in upcoming if d <= limit_day]
+    if not upcoming:
+        return
+    access_token = _yt_access_token()
+    if not access_token:
+        return
+    for day_num, video_path in upcoming[:ahead]:
+        try:
+            vid = _upload_youtube_video(day_num, video_path, access_token, "unlisted")
+            title, _, _ = _parse_youtube_txt(day_num)
+            videos.append(
+                {
+                    "day": day_num,
+                    "file": video_path.name,
+                    "video_id": vid,
+                    "title": title,
+                    "status": "unlisted",
+                }
+            )
+            videos.sort(key=lambda v: v.get("day", 0))
+            yt_file.write_text(
+                json.dumps(videos, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            print(f"YouTube Day {day_num} pre-uploaded UNLISTED ({vid}).")
+        except Exception as exc:  # noqa: BLE001
+            print(f"YouTube pre-upload failed for Day {day_num}: {exc}")
+            break
 
 
 def save_state(state: dict) -> None:
@@ -246,6 +332,12 @@ def main() -> int:
 
     state = load_state()
     posted_days = {entry["day"] for entry in state.get("posted", [])}
+
+    if not dry_run:
+        try:
+            youtube_preupload_unlisted(posted_days)
+        except Exception as exc:  # noqa: BLE001
+            print(f"YouTube pre-upload step failed: {exc}")
     today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     # Safety check 1: Never post more than 1 video per UTC day
